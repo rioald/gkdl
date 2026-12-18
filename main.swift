@@ -154,7 +154,17 @@ final class Engine {
     }
     // Keyboards map only the single keys, so a keyboard's Default follows just these.
     var mappedSources: [UInt64] { selectable(defaultSources) ?? [] }
-    var chosenCombos: [UInt64] { active && !paused ? defaultSources.filter(spaceCombos.contains) : [] }
+    var chosenCombos: [UInt64] { combos(sender: nil) }
+    // The combinations for a key from the keyboard `sender` names, which can have keys of its own.
+    func combos(sender: UInt64?) -> [UInt64] { active && !paused ? keyboards.combos(sender: sender, default: defaultSources) : [] }
+    // Whether a Korean/English key, Default's or a keyboard's own, is `key`.
+    func switches(_ key: UInt64) -> Bool { defaultSources.contains(key) || keyboards.maps(key, default: defaultSources) }
+    // On, a Space after other keys typed under the same Shift is typed. Off, Shift + Space always switches.
+    var shiftSpaceGuard: Bool {
+        get { defaults.object(forKey: "shiftSpaceGuard") == nil || defaults.bool(forKey: "shiftSpaceGuard") }
+        set { defaults.set(newValue, forKey: "shiftSpaceGuard") }
+    }
+    var usesShiftSpace: Bool { switches(spaceCombos[3]) || usedSourceKeys.values.contains(spaceCombos[3]) }
     var active: Bool { defaults.object(forKey: "active") == nil || defaults.bool(forKey: "active") }
     // Off for a while from the command line, such as while another app is in front: keyboards keep their own keys and the
     // tap stops, but the shortcut and the input menu stay, so it turns back on at once. Not saved; turning activation on ends it.
@@ -168,6 +178,9 @@ final class Engine {
     var escapeToEnglish: Bool { defaults.bool(forKey: "escapeToEnglish") }
     var swapBackquote: Bool { defaults.bool(forKey: "swapBackquote") }
     var universalControlCompat: Bool { defaults.bool(forKey: "universalControlCompat") }
+    // Command alone from a remote desktop keyboard is the Korean/English key.
+    var remoteCommand: Bool { defaults.bool(forKey: "remoteCommand") }
+    var syncMode: SyncMode { defaults.string(forKey: "sync").flatMap(SyncMode.init) ?? .off }
     // A Caps Lock chosen as a Korean/English key reaches macOS as the reserved F-key, never as Caps Lock; so does a source's key.
     // `fallback` checks default keys before they are saved.
     func capsLockSwitches(_ fallback: [UInt64]? = nil) -> Bool {
@@ -461,8 +474,7 @@ final class Engine {
     }
     // Set once the shortcut is written and active, so a pulse on that F-key switches.
     private(set) var liveNextTarget: TargetKey?
-    // The F-key whose pulse changed nothing; a new write or restore of the shortcut tries it again.
-    var nextFailedKey: String?
+    var nextFailure = NextSourceFailure()
     func updateNextShortcut() throws {
         guard let next = nextTarget else { try restoreNextShortcut(); return }
         var keys = shortcutPreferences.read()
@@ -487,7 +499,7 @@ final class Engine {
             defaults.set(keys["61"], forKey: "originalNextShortcut")
             defaults.set(true, forKey: "nextShortcutBackedUp")
         }
-        liveNextTarget = nil; nextFailedKey = nil
+        liveNextTarget = nil; nextFailure.clear()
         defaults.removeObject(forKey: "nextRestorePending")
         keys["61"] = ["enabled": true, "value": ["type": "standard", "parameters": [65535, next.keyCode, 0]]] as [String: Any]
         defaults.set(true, forKey: "nextActivatePending")
@@ -505,7 +517,7 @@ final class Engine {
     }
     // Gives the user's own next-source shortcut back, unless it was changed since.
     func restoreNextShortcut() throws {
-        liveNextTarget = nil; nextFailedKey = nil
+        liveNextTarget = nil; nextFailure.clear()
         guard defaults.bool(forKey: "nextShortcutBackedUp") else { return }
         settingsUpdateDepth += 1
         defer { settingsUpdateDepth -= 1 }
@@ -596,11 +608,12 @@ struct SpaceComboGate {
         if !flags.contains(.maskShift) { typedWithShift = false }
         else if type == .keyDown && code != Int64(kVK_Space) { typedWithShift = true }
     }
-    mutating func handle(down: Bool, repeatKey: Bool, flags: CGEventFlags, chosen: [UInt64]) -> (consume: Bool, switchNow: Bool) {
+    // `guarded` off, Shift + Space switches whatever was typed under that Shift.
+    mutating func handle(down: Bool, repeatKey: Bool, flags: CGEventFlags, chosen: [UInt64], guarded: Bool = true) -> (consume: Bool, switchNow: Bool) {
         if repeatKey { return (down && held, false) }
         if !down { defer { held = false }; return (held, false) }
         // A fresh press, even after a release missed while the tap was disabled.
-        held = (spaceCombo(flags: flags).map(chosen.contains) ?? false) && !(typedWithShift && flags.contains(.maskShift))
+        held = (spaceCombo(flags: flags).map(chosen.contains) ?? false) && !(guarded && typedWithShift && flags.contains(.maskShift))
         return (held, held)
     }
 }
@@ -845,15 +858,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var nativeRemote = NativeRemoteGate()
     var sourceHistory = SourceHistory()
     var landingGeneration = 0
+    var sourceSwitchOwner: pid_t?
+    var frontmostPID: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    var appSourceFocus = AppSourceFocus()
+    lazy var appSourcesSettings = AppSourcesSettings(owner: self)
+    lazy var sync = Sync(owner: self)
+    lazy var syncSettings = SyncSettings(owner: self)
+    lazy var remoteAppsSettings = RemoteAppsSettings(owner: self)
+    var remoteSenders = RemoteSenders()
+    var loneCommand = LoneCommandGate()
+    // The last key or click came from another machine's keyboard or pointer.
+    var remoteControlled = false
+    var frontBundleID: () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
+    // The apps a command names, and what each one found is called until the command lists it.
+    var findApp: (String) -> RemoteApp? = RemoteApps.find
+    var foundAppNames: [String: String] = [:]
+    lazy var remoteFront: () -> Bool = { [unowned self] in self.frontBundleID().map(self.remoteApps.contains) ?? false }
+    // A scroll or drag this recently, which the tap does not see.
+    var remotePointerMoved: (TimeInterval) -> Bool = { elapsed in
+        [CGEventType.scrollWheel, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged].contains {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) <= elapsed
+        }
+    }
+    // Whether the app with keyboard focus answers at once. One that does has gone through the events sent to it a while ago.
+    var keyFocusAnswers: () -> Bool = {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.05)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
+        let app = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(app, 0.05)
+        var role: CFTypeRef?
+        return AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &role) == .success
+    }
     // The source a switch is on its way to, and one that waits for it to land.
     var switchLanding: String?
+    var sourceArrival: SourceArrival?
     var queuedSwitch: (target: InputSourceIdentity, pulse: (CGEvent, CGEvent))?
-    // The next-source shortcut on its way, and where it went instead of the expected source, until the sources change.
+    // The next-source shortcut on its way. Unexpected arrivals cannot be attributed to this shortcut.
     var nextSent: (from: String, target: String, key: String)?
-    var missedNext: [String: String] = [:]
     // Keys typed while such a switch is on its way.
     var holdKeys = false
     var heldKeys: [CGEvent] = []
+    var bufferedSourceKeys: Set<Int64> = []
+    var sourceDiscardedKeys = SourceDiscardedKeys()
+    var postHeldKey: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
+    var inputSwitcher = InputSwitcher()
     var sourceCache: (list: [InputSourceIdentity], layouts: Set<String>)?
     // With added sources, selections that end where they started notify too; they change nothing to restore.
     var sourceNotifications = SourceNotifications()
@@ -892,6 +943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     let escapeSwitch = NSButton(checkboxWithTitle: "ESC 누를 시 영소문자로 변경", target: nil, action: nil)
     let backquoteSwitch = NSButton(checkboxWithTitle: "한글 상태에서 ₩와 ` 반전", target: nil, action: nil)
     let universalControlSwitch = NSButton(checkboxWithTitle: "유니버설 컨트롤 호환 모드", target: nil, action: nil)
+    let remoteCommandSwitch = NSButton(checkboxWithTitle: "Parsec ⌘ 호환 모드", target: nil, action: nil)
     var backquote = BackquoteSwap()
     let installCLI = NSButton(title: "CLI 설치", target: nil, action: nil)
     var commandPort: CFMessagePort?
@@ -916,6 +968,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func stopKeyTap() {
         terminalCorrection.reset()
         manualCorrection.reset()
+        appSourceFocus.cancel()
+        cancelSourceSwitch()
         optionInput.cancel()
         cancelCapsRestore()
         englishCaps.reset()
@@ -925,7 +979,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if let tap = keyTap { CFMachPortInvalidate(tap) }
         releaseHeldKeys()
         keyTapSource = nil; keyTap = nil; pressGate.held.removeAll(); nativeRemote = NativeRemoteGate(); spaceGate = SpaceComboGate()
-        sourceKeyGate.held.removeAll(); observedCaps = nil; backquote.reset()
+        sourceKeyGate.held.removeAll(); observedCaps = nil; backquote.reset(); loneCommand = LoneCommandGate(); remoteControlled = false
     }
     func ensureKeyTap() {
         defer { updateRemoteHold() }
@@ -962,6 +1016,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 owner.terminalCorrection.observe(event, enabled: owner.engine.active && owner.engine.manualCorrection && !owner.optionInput.busy, marker: owner.nativePulseMarker)
                 // Keys this app posts again, such as ones held while a switch landed, act only once.
                 let ours = event.getIntegerValueField(.eventSourceUserData) == owner.nativePulseMarker
+                if !ours && owner.sourceDiscardedKeys.consumes(event) { return nil }
+                if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown { owner.sourceMouseDown() }
+                if !ours && type != .keyUp && owner.watchesRemoteInput { owner.noteRemoteInput(event, type: type) }
                 if !ours && (type == .keyDown || type == .flagsChanged) {
                     owner.spaceGate.note(type: type, code: event.getIntegerValueField(.keyboardEventKeycode), flags: event.flags)
                     // Modifier events carry the lock, also a change no key made. A Caps Lock press right after a lock set by
@@ -999,8 +1056,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 // Keys typed before a switch with selections lands wait for it, so they reach the source it lands on.
                 if owner.holdKeys && code != Int64(owner.engine.target.keyCode) && owner.sourceKeyTarget(code) == nil
                     && !owner.pressGate.held.contains(code) && !owner.sourceKeyGate.held.contains(code) && owner.longPress.key != code {
-                    owner.holdKey(event)
-                    return nil
+                    if owner.holdKey(event) { return nil }
                 }
                 owner.swapBackquote(event)
                 // A source's key's F-key only switches, on press like the Korean/English key.
@@ -1055,6 +1111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     func updatePressAccess() {
         addedSources.refresh()
+        appSourcesSettings.refresh()
+        syncSettings.refresh()
         let trusted = engine.accessibilityTrusted()
         // Switching needs the tap, so without Accessibility only the permission button and the gkdl tab can be used.
         for control: NSControl in [enabled, login, showInMenuBar, iconPicker, picker, advancedButton] + specialButtons { control.isEnabled = trusted }
@@ -1093,6 +1151,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         backquoteSwitch.toolTip = trusted ? switchErrors[backquoteSwitch] : accessibilityHint
         universalControlSwitch.state = trusted && engine.universalControlCompat ? .on : .off
         universalControlSwitch.isEnabled = trusted
+        remoteCommandSwitch.state = trusted && engine.remoteCommand ? .on : .off
+        remoteCommandSwitch.isEnabled = trusted
+        remoteCommandSwitch.toolTip = trusted ? nil : accessibilityHint
         universalControlSwitch.toolTip = trusted ? nil : accessibilityHint
         pressAccess.toolTip = trusted && engine.active && !ready ? "권한 반영을 기다리는 중입니다. 계속 전환되지 않으면 앱을 다시 실행하세요."
             : "키를 누르는 순간 전환하려면 접근성 권한이 필요합니다."
@@ -1106,7 +1167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc func toggleFeature(_ sender: NSButton) {
         let keys: [NSButton: String] = [longPressSwitch: "longPressCapsLock",
             preserveCapsSwitch: "preserveCapsLock", koreanCapsSwitch: "koreanCapsLock", escapeSwitch: "escapeToEnglish",
-            backquoteSwitch: "swapBackquote", universalControlSwitch: "universalControlCompat"]
+            backquoteSwitch: "swapBackquote", universalControlSwitch: "universalControlCompat", remoteCommandSwitch: "remoteCommand"]
         guard let key = keys[sender] else { return }
         cancelLongPress()
         switchErrors[sender] = nil
@@ -1155,9 +1216,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     // True when the Space belongs to a chosen combination and must reach neither apps nor system shortcuts.
     func handleSpaceCombo(_ event: CGEvent) -> Bool {
         guard event.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Space) else { return false }
-        let own = sourceCombos
-        let decision = spaceGate.handle(down: event.type == .keyDown,
-            repeatKey: event.getIntegerValueField(.keyboardEventAutorepeat) != 0, flags: event.flags, chosen: engine.chosenCombos + own.keys)
+        // The keyboard the Space came from has its own keys.
+        let sender = RemoteKeyboards.senderField.map { UInt64(bitPattern: event.getIntegerValueField($0)) }
+        // A keyboard left out keeps the sources' combinations too, as it does their single keys.
+        let chosen = engine.combos(sender: sender == 0 ? nil : sender)
+        let own = engine.keyboards.leftOut(sender: sender) ? [:] : sourceCombos(besides: chosen)
+        let decision = spaceGate.handle(down: event.type == .keyDown, repeatKey: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+            flags: event.flags, chosen: chosen + own.keys, guarded: engine.shiftSpaceGuard)
         if decision.switchNow, let id = spaceCombo(flags: event.flags).flatMap({ own[$0] }) {
             guard switchToKeySource(id, key: event) else { spaceGate.held = false; return false }
         } else if decision.switchNow {
@@ -1170,6 +1235,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     // `key` is the key that switches, when there is one.
     func rememberCapsBeforeSwitch(_ key: CGEvent? = nil) {
+        // A switch asked for by hand wins over the app's own source on its way.
+        appSourceFocus.cancel()
         guard capsPreservationActive else { return }
         if let key, remoteKeyboards.sentFromOtherMac(key) { englishCaps.followSender(key.flags.contains(.maskAlphaShift)) }
         englishCaps.willSwitch(english: currentLanguage.hasPrefix("en"), actual: currentCaps,
@@ -1255,6 +1322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if pendingCapsState != nil { pendingCapsState = false; longPressOwner = nil; capsTransitionFeature = escapeSwitch; return }
         let language = currentLanguage
         guard escapeNeedsEnglish(language: language, upper: caps || rememberedUpper, switching: switchInFlight(from: language)) else { return }
+        appSourceFocus.cancel()
         cancelLongPress()
         beginCapsTransition(false, pulse: nativeSwitchPulse(keyCode: engine.target.keyCode, marker: nativePulseMarker), from: escapeSwitch)
     }
@@ -1327,7 +1395,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         switchErrors[feature] = message
         updatePressAccess()
     }
+    // The previous-source shortcut needs macOS's input switcher running; the next-source one does not.
+    func wakeInputSwitcher(for pulse: (CGEvent, CGEvent), waiting: Bool) {
+        if pulse.0.getIntegerValueField(.keyboardEventKeycode) == Int64(engine.target.keyCode) { inputSwitcher.wake(waiting: waiting) }
+    }
     func postSwitchPulse(_ pulse: (CGEvent, CGEvent)) {
+        wakeInputSwitcher(for: pulse, waiting: true)
         noteSwitchSent()
         // Notices from here on are this switch's, not those of a next-source shortcut sent before.
         nextSent = nil
@@ -1396,13 +1469,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.finishPermissionVisit() }
             }
         })
-        observers.append(center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+        appSourceFocus.begin(frontmostPID())
+        observers.append(center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] notice in
             self?.terminalCorrection.frontmostChanged()
             self?.manualCorrection.reset()
             self?.optionInput.cancel(focusChanged: true)
             self?.updateRemoteHold()
+            if let self, let owner = self.sourceSwitchOwner, owner != self.frontmostPID() { self.cancelSourceSwitch() }
+            if let app = notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { self?.appSourceActivated(app); self?.remoteAppActivated(app) }
         })
-        observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.terminalCorrection.reset(); self?.manualCorrection.reset(); self?.optionInput.cancel() })
+        observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            // Keys held for a switch must not go on under the lock screen or after waking.
+            self?.terminalCorrection.reset(); self?.manualCorrection.reset()
+            self?.appSourceFocus.cancel(); self?.cancelSourceSwitch(discardKeys: true); self?.optionInput.cancel()
+        })
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.recover() })
         }
@@ -1593,12 +1673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             self.manualCorrection.sourceChanged()
             let id = self.currentSource?.id
             if let id { self.sourceHistory.note(id) }
-            self.nextLanded(id)
-            if id == self.switchLanding {
-                self.switchLanding = nil
-                // After this notification is handled, like a key pressed now.
-                DispatchQueue.main.async { [weak self] in self?.runQueuedSwitch() }
-            }
+            self.observeSourceArrival(id)
             let added = self.addedSourcesActive
             guard self.sourceNotifications.handles(id, addedSources: added) else { return }
             // The switch on its way has landed, so the next ESC needs its own. With added sources the selections before a
@@ -1614,7 +1689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     // A source's key maps or goes back to the keyboard as its source comes and goes.
     @objc func enabledSourcesChanged() {
         RunLoop.main.perform(inModes: [.common]) { [weak self] in
-            self?.sourceCache = nil; self?.nativeIconCache = [:]; self?.missedNext = [:]; self?.engine.nextFailedKey = nil; self?.repair(); self?.addedSources.refresh(force: true)
+            self?.sourceCache = nil; self?.nativeIconCache = [:]; self?.engine.nextFailure.clear(); self?.repair(); self?.addedSources.refresh(force: true)
         }
     }
     func updateInputIndicator() {
@@ -1627,6 +1702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let badge = isKorean(source) || isEnglish(source) ? "" : sourceBadgeLabel(source.language, position: sourcePosition(source.id))
         indicator = (source, badge)
         showIndicator()
+        syncObserved(source)
     }
     // The current source as last read, and its badge text when it is neither Korean nor English.
     var indicator: (source: InputSourceIdentity, badge: String)?
@@ -1645,11 +1721,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if item?.length != badge.size.width + 6 { item?.length = badge.size.width + 6 }
         let shown = updateArrow ? withUpdateArrow(badge) : badge
         if button.image !== shown { button.title = ""; button.image = shown; button.imagePosition = .imageOnly }
-        let warning = engine.keyboards.warning.map { "\n\($0)" } ?? ""
-        let tip = "\(AppIdentity.name) · 현재 입력 소스: \(source.language)\(warning)"
+        let warning = engine.keyboards.warning.map { ", \($0)" } ?? ""
         let update = updateArrow ? ", 업데이트 가능" : ""
         let spoken = "\(AppIdentity.name), 현재 입력 \(name)\(warning)\(update)"
-        if button.toolTip != tip { button.toolTip = tip }
+        // No tool tip: from macOS 27.2 a status item's tool tip can stay on screen, and moves to the pointer as it changes.
         if button.accessibilityLabel() != spoken { button.setAccessibilityLabel(spoken) }
     }
     // The Korean and English icons elsewhere: the menu, which also checks the current source, the previews and the added
@@ -1720,7 +1795,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         menuInputTimer = nil
     }
     func selectLanguage(_ prefix: String) {
-        if let source = menuLanguageSource(prefix).flatMap({ Self.sourceForID($0.id) }) { rememberCapsBeforeSwitch(); _ = TISSelectInputSource(source) }
+        appSourceFocus.cancel(); cancelSourceSwitch(discardKeys: true)
+        if let chosen = menuLanguageSource(prefix), let source = Self.sourceForID(chosen.id) {
+            rememberCapsBeforeSwitch(); syncAnnounce(chosen); _ = TISSelectInputSource(source)
+        }
         updateInputIndicator()
     }
     @objc func selectKorean() { selectLanguage("ko") }
@@ -1821,7 +1899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         do { try engine.restore(); lastError = ""; stickyError = ""; repairFailed = false; refreshStatus() } catch { report(error) }
         resetSelection(); syncCapsPreservation(); updatePressAccess(); refreshKeyboardState()
     }
-    func recover() { terminalCorrection.reset(); manualCorrection.reset(); sourceCache = nil; engine.nextFailedKey = nil; engine.followedNext = nil; observedCaps = nil; queuedSwitch = nil; releaseHeldKeys(); optionInput.cancel(); if capsRestoreTasks.isEmpty { englishCaps.switching = false }; cancelLongPress(); longPress = LongPressState(); pressGate.held.removeAll(); nativeRemote = NativeRemoteGate(); spaceGate = SpaceComboGate(); sourceKeyGate.held.removeAll(); for delay in [0.5, 2.0, 5.0] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.repair() } } }
+    func recover() { terminalCorrection.reset(); manualCorrection.reset(); appSourceFocus.cancel(); cancelSourceSwitch(); sourceCache = nil; engine.nextFailure.clear(); engine.followedNext = nil; observedCaps = nil; optionInput.cancel(); if capsRestoreTasks.isEmpty { englishCaps.switching = false }; cancelLongPress(); longPress = LongPressState(); pressGate.held.removeAll(); nativeRemote = NativeRemoteGate(); spaceGate = SpaceComboGate(); sourceKeyGate.held.removeAll(); for delay in [0.5, 2.0, 5.0] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.repair() } } }
     // The tap does not see Caps Lock on another user's login window, and leaves it alone on the lock screen. Coming back
     // with English (or Korean showing the English case) selected, the lock as left there is the English case. A restore on
     // its way finishes first: unlocking can land in Korean while its input method turns the lock off.
@@ -1832,6 +1910,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     // The 1-second repair follows the lock too; this only makes it sooner.
     @objc func screenLockChanged(_ notification: Notification) {
+        // Keys held for a switch are dropped when locking: released now, they would go into the password field.
+        appSourceFocus.cancel(); cancelSourceSwitch(discardKeys: notification.name.rawValue == "com.apple.screenIsLocked")
         // Key releases on the lock screen never reached the tap, so keys held before it count as released.
         if notification.name.rawValue == "com.apple.screenIsUnlocked" { recover() }
         repair()
@@ -1850,6 +1930,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             do { try engine.resume(); waitingForAccess = false } catch { report(error); return }
         }
         ensureKeyTap()
+        sync.update()
+        if engine.active && !engine.paused && !engine.sessionAway() { inputSwitcher.wake(waiting: false) }
         do { try engine.repair(); if repairFailed { repairFailed = false; stickyError = "" } } catch { report(error); repairFailed = !(error is KeyboardError) }
         // This follows the session itself, as the unlock notice can come late. Not at once: right after unlocking, the lock
         // screen's U.S. can still be selected.
@@ -1904,12 +1986,120 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc func quit() { NSApp.terminate(nil) }
 }
 
+// One gksdud per user. The command port shows a running app only within its login session, and an app that outlived a
+// logout is in none, so a file lock tells: the kernel names its holder and frees it however that app ends, and the holder
+// writes down its audit session, which the next login does not share.
+enum InstanceLock {
+    // In Application Support, as macOS clears files older than three days out of the temporary folder. One per Mac, as a home
+    // on a network volume is shared, and its locks with it.
+    static var file: URL {
+        var host = UUID().uuid, timeout = timespec(tv_sec: 1, tv_nsec: 0)
+        let found = withUnsafeMutableBytes(of: &host) { gethostuuid($0.baseAddress!.assumingMemoryBound(to: UInt8.self), &timeout) } == 0
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.zzune.gkdl")
+            .appendingPathComponent(found ? "instance-\(UUID(uuid: host).uuidString).lock" : "instance.lock")
+    }
+    static var session: au_asid_t {
+        var info = auditinfo_addr()
+        return getaudit_addr(&info, Int32(MemoryLayout<auditinfo_addr>.size)) == 0 ? info.ai_asid : 0
+    }
+    // Whether this launch is of the login the window server shows, which one over SSH or left from an ended login is not.
+    // Without the session's audit id, whether it is on the console.
+    static var inLogin: Bool {
+        guard let current = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        guard let id = current["kCGSSessionAuditIDKey"] as? Int else { return current[kCGSessionOnConsoleKey as String] as? Bool == true }
+        return id == Int(session)
+    }
+    // Open for as long as the app runs, as closing it gives the lock up.
+    private static var descriptor: Int32 = -1
+    // False when another app holds the lock in this session; one quitting is given `settle` to go. One from a session that
+    // has ended is ended as a logout would end it, and this one takes over.
+    static func claim(_ file: URL = InstanceLock.file, session: au_asid_t = InstanceLock.session, settle: TimeInterval = 3,
+                      patience: TimeInterval = 2, inLogin: () -> Bool = { InstanceLock.inLogin }) -> Bool {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let opened = open(file.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        // Without the file, or a lock on its volume, nothing tells the apps apart, and the app still starts.
+        guard opened >= 0 else { return true }
+        var lock = flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+        // True when taken, false while another holds it, nil where the volume cannot lock.
+        func take() -> Bool? {
+            if fcntl(opened, F_SETLK, &lock) == 0 { return true }
+            return errno == EAGAIN || errno == EACCES ? false : nil
+        }
+        func holder() -> pid_t {
+            var holder = lock
+            return fcntl(opened, F_GETLK, &holder) == 0 && holder.l_type != F_UNLCK ? holder.l_pid : 0
+        }
+        var taken = take()
+        // A few rounds, as another launch may end the same holder and take the lock meanwhile.
+        for _ in 0..<3 where taken == false {
+            // The holder writes its record right after it takes the lock.
+            var pid: pid_t = 0, other: au_asid_t?
+            _ = retry(for: 1) {
+                pid = holder()
+                if pid == 0 { taken = take() } else { other = recorded(opened, by: pid) }
+                return other != nil || taken != false
+            }
+            guard taken == false else { break }
+            // One that does not say where it runs is left alone.
+            guard let other else { close(opened); return false }
+            if other == session {
+                guard retry(for: settle, until: { taken = take(); return taken != false }) else { close(opened); return false }
+                break
+            }
+            // Launched outside the login, this one would end a working app and run without the window server.
+            guard inLogin() else { close(opened); return false }
+            // Only this holder is signalled; one that took the lock meanwhile is looked at again.
+            for signal in [SIGTERM, SIGKILL] where holder() == pid && isGksdud(pid) {
+                guard kill(pid, signal) == 0 else { break }
+                if retry(for: patience, until: { taken = take(); return taken != false || holder() != pid }) { break }
+            }
+        }
+        guard taken == true else { close(opened); return taken == nil }
+        descriptor = opened
+        let record = "\(getpid()) \(session)\n"
+        ftruncate(opened, 0)
+        _ = record.withCString { pwrite(opened, $0, strlen($0), 0) }
+        return true
+    }
+    // The session `pid` wrote down, nil until it has.
+    static func recorded(_ descriptor: Int32, by pid: pid_t) -> au_asid_t? {
+        var bytes = [UInt8](repeating: 0, count: 64)
+        let count = pread(descriptor, &bytes, bytes.count, 0)
+        let text = String(decoding: bytes.prefix(max(count, 0)), as: UTF8.self)
+        guard let end = text.firstIndex(of: "\n") else { return nil }
+        let fields = text[..<end].split(separator: " ")
+        guard fields.count == 2, pid_t(fields[0]) == pid else { return nil }
+        return au_asid_t(fields[1])
+    }
+    static func retry(for seconds: TimeInterval, until done: () -> Bool) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        repeat {
+            if done() { return true }
+            usleep(10_000)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return false
+    }
+    // Signalled only as this app, as another program may hold the file. By name, which stays when a reinstall deletes the bundle.
+    static func isGksdud(_ pid: pid_t) -> Bool {
+        var name = [CChar](repeating: 0, count: 64)
+        guard proc_name(pid, &name, UInt32(name.count)) > 0 else { return false }
+        return String(cString: name) == Bundle.main.executableURL?.lastPathComponent
+    }
+    static func release() {
+        if descriptor >= 0 { close(descriptor) }
+        descriptor = -1
+    }
+}
+
 if CommandLine.arguments.dropFirst().first == "--install-update" {
     do { try UpdateInstaller.runHelper(CommandLine.arguments) } catch { fputs("Update helper failed: \(error.localizedDescription)\n", stderr); exit(1) }
 } else {
     #if TESTS
     if runTestMode() { exit(0) }
     #endif
+    // Before this launch changes anything, permissions included.
+    if !InstanceLock.claim() { fputs("gkdl가 이미 실행 중입니다.\n", stderr); exit(0) }
     // Development settings and permissions belong to a separate bundle. Start inactive
     // so opening a preview does not take over the installed app's keyboard mappings.
     if AppIdentity.isDevelopment { UserDefaults.standard.register(defaults: ["active": false]) }

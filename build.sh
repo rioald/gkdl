@@ -33,7 +33,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 swiftc -parse-as-library -D ICON_GENERATOR -module-cache-path "$stage/module-cache" DudIcon.swift -o "$stage/icon-generator"
 "$stage/icon-generator" "$stage/AppIcon.iconset"
 iconutil -c icns "$stage/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
-sources=(main.swift DudIcon.swift KeyboardManagement.swift KeyboardSettings.swift SettingsWindow.swift InputSources.swift UpdateChecking.swift UpdateInstaller.swift SpecialCharacters.swift CLI.swift CLIServer.swift UniversalControl.swift CLITests.swift CorrectionAccessibility.swift TerminalCorrection.swift ManualCorrection.swift KeyboardTests.swift FeatureTests.swift ManualCorrectionTests.swift SelfTest.swift)
+sources=(main.swift DudIcon.swift KeyboardManagement.swift KeyboardSettings.swift SettingsWindow.swift InputSources.swift AppInputSources.swift UpdateChecking.swift UpdateInstaller.swift SpecialCharacters.swift CLI.swift CLIServer.swift UniversalControl.swift Remote.swift Sync.swift CLITests.swift CorrectionAccessibility.swift TerminalCorrection.swift ManualCorrection.swift KeyboardTests.swift FeatureTests.swift ManualCorrectionTests.swift SelfTest.swift)
 variant_flags=()
 if [[ "$variant" == beta || "$variant" == canary ]]; then
   sources+=(ArasoBetaIntegration.swift)
@@ -84,6 +84,7 @@ codesign --force "${sign_args[@]}" --options runtime "$test_app"
 "$test_app/Contents/MacOS/gkdl-dev-tests" --self-test
 "$app/Contents/Helpers/gkdl" help settings >/dev/null
 if "$app/Contents/Helpers/gkdl" set no-such=on 2>/dev/null; then exit 1; else test $? -eq 2; fi
+if "$app/Contents/Helpers/gkdl" --select-input-source; then exit 1; else test $? -eq 1; fi
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
 ditto -c -k --keepParent --norsrc "$app" "$output_dir/$archive_prefix-$version-macos-universal.zip"
 codesign -d -r- "$app"

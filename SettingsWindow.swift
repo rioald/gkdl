@@ -38,10 +38,10 @@ extension AppDelegate {
         full(inputRow, in: root)
         testInput.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -48).isActive = true
         let host = NSView(); full(host, in: root)
-        var titles = ["일반", "대소문자", "특수문자", "추가기능", "아차차", "gkdl"]
-        var glyphs = ["", "Aa", "⌥", "+", "aㅁ", "?"]
+        var titles = ["일반", "대소문자", "특수문자", "추가기능", "원격", "아차차", BuildKind.appName]
+        var glyphs = ["", "Aa", "⌥", "+", "⇄", "aㅁ", "?"]
         #if ARASO_BETA
-        titles.insert("Beta", at: 5); glyphs.insert("β", at: 5)
+        titles.insert("Beta", at: 6); glyphs.insert("β", at: 6)
         #endif
         for _ in titles {
             let panel = column(); host.addSubview(panel)
@@ -56,7 +56,7 @@ extension AppDelegate {
             button.tag = index; button.setButtonType(.toggle); button.bezelStyle = .regularSquare
             button.isBordered = false; button.imagePosition = .imageAbove; button.imageScaling = .scaleProportionallyDown
             button.font = .systemFont(ofSize: 10)
-            button.image = index == 0 ? sourceMenuIcon(korean: true) : tabGlyph(glyphs[index], fontSize: index == 4 ? 14 : 16)
+            button.image = index == 0 ? sourceMenuIcon(korean: true) : tabGlyph(glyphs[index], fontSize: index == 5 ? 14 : 16)
             button.setAccessibilityLabel(title + " 탭")
             tabs.addArrangedSubview(button); tabButtons.append(button)
         }
@@ -110,13 +110,13 @@ extension AppDelegate {
             general.setCustomSpacing(28, after: general.arrangedSubviews.last!); separator(in: general)
             general.setCustomSpacing(28, after: general.arrangedSubviews.last!); heading(title, in: general)
         }
-        // Under 메뉴바에 표시, and only with it.
-        func indented(_ button: NSButton) {
+        // Under the setting it needs.
+        func indented(_ button: NSButton, in panel: NSStackView) {
             button.translatesAutoresizingMaskIntoConstraints = false
             let row = NSView(); row.addSubview(button)
             NSLayoutConstraint.activate([button.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 20),
                 button.topAnchor.constraint(equalTo: row.topAnchor), button.bottomAnchor.constraint(equalTo: row.bottomAnchor)])
-            full(row, in: general)
+            full(row, in: panel)
         }
         pressAccess.target = self; pressAccess.action = #selector(requestPressAccess); pressAccess.bezelStyle = .rounded
         pressAccessRequired.font = .systemFont(ofSize: 11); pressAccessRequired.textColor = .systemOrange
@@ -147,13 +147,13 @@ extension AppDelegate {
         general.addArrangedSubview(showInMenuBar)
         hint("⌘+드래그로 위치를 옮길 수 있어요.", in: general)
         replaceInputMenu.target = self; replaceInputMenu.action = #selector(toggleReplaceInputMenu)
-        general.setCustomSpacing(12, after: general.arrangedSubviews.last!); indented(replaceInputMenu)
+        general.setCustomSpacing(12, after: general.arrangedSubviews.last!); indented(replaceInputMenu, in: general)
         iconCaseSwitch.target = self; iconCaseSwitch.action = #selector(toggleIconCase)
         iconCaseSwitch.state = engine.defaults.bool(forKey: "iconCase") ? .on : .off
-        general.setCustomSpacing(12, after: general.arrangedSubviews.last!); indented(iconCaseSwitch)
+        general.setCustomSpacing(12, after: general.arrangedSubviews.last!); indented(iconCaseSwitch, in: general)
         updateBadgeSwitch.target = self; updateBadgeSwitch.action = #selector(toggleUpdateBadge)
         updateBadgeSwitch.state = showsUpdateBadge ? .on : .off
-        general.setCustomSpacing(12, after: general.arrangedSubviews.last!); indented(updateBadgeSwitch)
+        general.setCustomSpacing(12, after: general.arrangedSubviews.last!); indented(updateBadgeSwitch, in: general)
         general.setCustomSpacing(24, after: general.arrangedSubviews.last!)
         iconPicker.addItems(withTitles: ["한 / dud", "한 / A", "KO / EN", "ㅎuㅎ / dud", "하이 / gkdl"])
         iconPicker.selectItem(at: iconStyle); iconPicker.target = self; iconPicker.action = #selector(changeIconStyle)
@@ -176,7 +176,9 @@ extension AppDelegate {
         hint("누른 즉시 한영 전환, 길게 유지시 대소문자 전환", in: caps)
         caps.addArrangedSubview(preserveCapsSwitch)
         koreanCapsSwitch.target = self; koreanCapsSwitch.action = #selector(toggleFeature(_:))
-        caps.addArrangedSubview(koreanCapsSwitch)
+        caps.setCustomSpacing(12, after: preserveCapsSwitch); indented(koreanCapsSwitch, in: caps)
+        escapeSwitch.target = self; escapeSwitch.action = #selector(toggleFeature(_:))
+        caps.setCustomSpacing(24, after: caps.arrangedSubviews.last!); caps.addArrangedSubview(escapeSwitch)
         let symbols = tabPanels[2]
         heading("특수문자", in: symbols)
         for (index, title) in ["영어처럼 특수문자 입력", "Option 문자 입력 차단"].enumerated() {
@@ -190,15 +192,11 @@ extension AppDelegate {
         specialStatus.font = .systemFont(ofSize: 11); specialStatus.textColor = .secondaryLabelColor
         full(specialStatus, in: symbols)
         let extras = tabPanels[3]
-        heading("입력 소스 관리", in: extras)
+        heading("다국어 및 추가 입력 소스 관리", in: extras)
         addedSources.install(in: extras)
         separator(in: extras)
-        heading("기타", in: extras)
-        escapeSwitch.target = self; escapeSwitch.action = #selector(toggleFeature(_:))
-        extras.addArrangedSubview(escapeSwitch)
-        universalControlSwitch.target = self; universalControlSwitch.action = #selector(toggleFeature(_:))
-        extras.addArrangedSubview(universalControlSwitch)
-        hint("유니버설 컨트롤로 사용시 전환이 잘 안된다면, 원격 기기에서 켜 주세요.", in: extras)
+        heading("앱 포커스 시 입력 소스 전환", in: extras)
+        appSourcesSettings.install(in: extras)
         separator(in: extras)
         // Installing needs no Accessibility, so this section never dims.
         heading("CLI", in: extras, dims: false)
@@ -208,7 +206,19 @@ extension AppDelegate {
         extras.addArrangedSubview(cliRow)
         hint("터미널, Hammerspoon 등에서 gkdl 명령으로 설정을 바꿀 수 있어요.", in: extras, indent: 0, dims: false)
         refreshCLIButton()
-        let correction = tabPanels[4]
+        let remote = tabPanels[4]
+        heading("Tailscale로 동기화", in: remote)
+        syncSettings.install(in: remote)
+        hint("한영 전환 시 Tailscale 내의 다른 기기들도 전환합니다.", in: remote, indent: 0)
+        separator(in: remote)
+        heading("원격 데스크톱", in: remote)
+        remoteCommandSwitch.target = self; remoteCommandSwitch.action = #selector(toggleFeature(_:))
+        remote.addArrangedSubview(remoteCommandSwitch)
+        hint("Parsec으로 원격 접속 중 ⌘로 전환합니다.(구조적으로 좌우 구분이 없습니다.) 원격 기기에서 켜 주세요.", in: remote)
+        universalControlSwitch.target = self; universalControlSwitch.action = #selector(toggleFeature(_:))
+        remote.addArrangedSubview(universalControlSwitch)
+        hint("유니버설 컨트롤로 사용시 전환이 잘 안된다면, 원격 기기에서 켜 주세요.", in: remote)
+        let correction = tabPanels[5]
         manualCorrectionSwitch.target = self; manualCorrectionSwitch.action = #selector(toggleManualCorrection)
         correction.addArrangedSubview(manualCorrectionSwitch)
         manualShortcutPicker.addItems(withTitles: ManualCorrectionShortcut.allCases.map(\.title))
@@ -224,7 +234,7 @@ extension AppDelegate {
         correctionStatus.font = .systemFont(ofSize: 11); correctionStatus.textColor = .secondaryLabelColor
         full(correctionStatus, in: correction)
         #if ARASO_BETA
-        addArasoBetaControls(to: tabPanels[5])
+        addArasoBetaControls(to: tabPanels[6])
         #endif
         let about = tabPanels.last!; about.alignment = .centerX; about.spacing = 18
         // Load the artwork directly, without the system's rounded app-icon background.
@@ -362,7 +372,7 @@ extension AppDelegate {
         let release = updates.available
         tabButtons.last?.image = release == nil ? tabGlyph("?") : updateGlyph(NSSize(width: 24, height: 20), color: .controlAccentColor)
         selectTab(selectedTab)
-        tabButtons.last?.setAccessibilityLabel(release == nil ? "\(AppIdentity.name) 탭" : "\(AppIdentity.name) 탭, 업데이트 가능")
+        tabButtons.last?.setAccessibilityLabel(release == nil ? "\(BuildKind.appName) 탭" : "\(BuildKind.appName) 탭, 업데이트 가능")
         for entry in item?.menu?.items ?? [] where entry.action == #selector(showAbout) { entry.isHidden = updates.announced == nil }
         let arrow = showsUpdateBadge && updates.announced != nil
         if updateArrow != arrow { updateArrow = arrow; showIndicator() }

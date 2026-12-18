@@ -19,6 +19,12 @@ func runTestMode() -> Bool {
     } else if arguments.contains("--self-test-correction-editors") {
         setbuf(stdout, nil)
         runCorrectionEditorTests()
+    } else if let index = arguments.firstIndex(of: "--hold-instance-lock"), arguments.count > index + 2 {
+        let release = arguments.firstIndex(of: "--release-after").flatMap { arguments.count > $0 + 1 ? TimeInterval(arguments[$0 + 1]) : nil }
+        holdInstanceLock(URL(fileURLWithPath: arguments[index + 1]), session: au_asid_t(arguments[index + 2]) ?? 0,
+                         ignoringTermination: arguments.contains("--ignore-termination"), releaseAfter: release ?? 30)
+    } else if let index = arguments.firstIndex(of: "--instance-lock-holder"), arguments.count > index + 1 {
+        printInstanceLockHolder(URL(fileURLWithPath: arguments[index + 1]))
     } else if arguments.contains("--self-test") {
         runSelfTest()
     } else if arguments.contains("--integration-test") {
@@ -31,16 +37,22 @@ func runTestMode() -> Bool {
 
 func runSelfTest() {
     setbuf(stdout, nil)
+    InputSwitcher.system = false
+    Sync.system = false
     do { try runSettingsReentrancyTests() } catch { fputs("Settings reentrancy tests failed: \(error)\n", stderr); exit(1) }
     do { try runShortcutRestoreTests() } catch { fputs("Shortcut tests failed: \(error)\n", stderr); exit(1) }
     do { try runExitTests() } catch { fputs("Exit tests failed: \(error)\n", stderr); exit(1) }
     runFeatureTests()
     runUniversalControlTests()
+    runRemoteTests()
+    runSyncTests()
     runKeyboardTests()
     runRightControlTests()
     runSessionAwayTests()
     runCapsLockKeyTests()
     runAddedSourceTests()
+    runAppSourceTests()
+    runSourceSwitchTests()
     runSourceKeyTests()
     runSourceKeyTapTests()
     runSourceKeyWarningTests()
@@ -182,6 +194,9 @@ func runSelfTest() {
     precondition(shiftSpace() && shiftSpace(), "Space first under Shift switches, again for each Space")
     space.note(type: .keyDown, code: Int64(kVK_ANSI_A), flags: .maskShift)
     precondition(!shiftSpace() && !shiftSpace(), "A Space after capitals typed under the same Shift is typed")
+    let unguarded = space.handle(down: true, repeatKey: false, flags: .maskShift, chosen: shiftOnly, guarded: false)
+    precondition(unguarded.consume && unguarded.switchNow && spaceKey(false, .maskShift, chosen: shiftOnly).consume && !shiftSpace(),
+        "With the guard off that Space switches; the guard decides each press")
     space.note(type: .flagsChanged, code: Int64(kVK_Shift), flags: [])
     space.note(type: .flagsChanged, code: Int64(kVK_Shift), flags: .maskShift)
     precondition(shiftSpace(), "A new Shift switches again")

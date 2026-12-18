@@ -99,6 +99,7 @@ func runFeatureTests() {
     featureCheck(stable("1.3.0", nil).archiveName == "gkdl-1.3.0-macos-universal.zip", "Keep the published gkdl archive format")
     print("PASS: numeric versions, trusted gkdl release URLs, daily schedule, retry/cache/offline/upgrade behavior, summaries and warnings of every newer version, links, gkdl archive format")
     do { try runUpdateInstallTests() } catch { preconditionFailure("Installer tests: \(error)") }
+    do { try runInstanceLockTests() } catch { preconditionFailure("Instance lock tests: \(error)") }
     runPrereleaseTests()
     runOptionInputTests()
     runOptionRepeatTests()
@@ -784,6 +785,95 @@ func runUpdateInstallTests() throws {
     print("PASS: archive checksums/paths/link and size rejection, release asset origin, validation before replacement, move/launch rollback, successful replacement")
 }
 
+// The other app of the instance lock tests: holds the lock as an app of `session`, says so, and waits to be ended or quits
+// after a while.
+func holdInstanceLock(_ file: URL, session: au_asid_t, ignoringTermination: Bool, releaseAfter: TimeInterval) {
+    if ignoringTermination { signal(SIGTERM, SIG_IGN) }
+    featureCheck(InstanceLock.claim(file, session: session, settle: 0.1, inLogin: { true }))
+    print("locked"); fflush(stdout)
+    Thread.sleep(forTimeInterval: releaseAfter)
+}
+
+// The pid holding the lock, 0 when it is free; asked from another process, as a process never sees its own lock.
+func printInstanceLockHolder(_ file: URL) {
+    let opened = open(file.path, O_RDWR)
+    var lock = flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+    let held = opened >= 0 && fcntl(opened, F_GETLK, &lock) == 0 && lock.l_type != F_UNLCK
+    print(held ? lock.l_pid : 0)
+}
+
+func runInstanceLockTests() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("gksdud-instance-test-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let here = InstanceLock.session, ended = here &+ 1
+    func run(_ arguments: [String], as executable: URL? = Bundle.main.executableURL) throws -> (Process, Pipe) {
+        let process = Process(), output = Pipe()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.standardOutput = output
+        try process.run()
+        return (process, output)
+    }
+    // Real children, as a process never conflicts with a lock of its own.
+    func holder(_ label: String, session: au_asid_t, _ options: [String] = [], as executable: URL? = Bundle.main.executableURL) throws -> (URL, Process) {
+        let file = root.appendingPathComponent("\(label)/instance.lock")
+        let (process, output) = try run(["--hold-instance-lock", file.path, String(session)] + options, as: executable)
+        featureCheck(String(data: output.fileHandleForReading.availableData, encoding: .utf8) == "locked\n", "The other app holds the lock first")
+        return (file, process)
+    }
+    func lockHolder(_ file: URL) throws -> pid_t {
+        let (process, output) = try run(["--instance-lock-holder", file.path])
+        process.waitUntilExit()
+        return pid_t(String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
+    }
+    let (file, other) = try holder("session", session: here)
+    let left = !InstanceLock.claim(file, settle: 0.1)
+    let kept = try lockHolder(file)
+    featureCheck(left && other.isRunning && kept == other.processIdentifier, "A launch beside an app in this session leaves it running")
+    other.terminate(); other.waitUntilExit()
+
+    let (endedFile, leftover) = try holder("ended", session: ended)
+    featureCheck(!InstanceLock.claim(endedFile, inLogin: { false }) && leftover.isRunning, "A launch outside the login session ends no app")
+    featureCheck(InstanceLock.claim(endedFile, inLogin: { true }))
+    leftover.waitUntilExit()
+    featureCheck(leftover.terminationReason == .uncaughtSignal && leftover.terminationStatus == SIGTERM, "An app of an ended session is ended as a logout would end it")
+    // Read last, as closing any descriptor of the file gives this process's lock up.
+    let taken = try lockHolder(endedFile), record = try String(contentsOf: endedFile, encoding: .utf8)
+    featureCheck(taken == getpid() && record == "\(getpid()) \(here)\n", "This launch takes the lock and writes down its session")
+    InstanceLock.release()
+
+    let (stubbornFile, stubborn) = try holder("stubborn", session: ended, ["--ignore-termination"])
+    featureCheck(InstanceLock.claim(stubbornFile, patience: 1, inLogin: { true }))
+    stubborn.waitUntilExit()
+    featureCheck(stubborn.terminationReason == .uncaughtSignal && stubborn.terminationStatus == SIGKILL, "One ignoring SIGTERM does not keep the lock")
+    let killed = try lockHolder(stubbornFile)
+    featureCheck(killed == getpid())
+    InstanceLock.release()
+
+    let (quitting, quitter) = try holder("quitting", session: here, ["--release-after", "0.3"])
+    featureCheck(InstanceLock.claim(quitting), "An app quitting leaves the lock to the next")
+    quitter.waitUntilExit()
+    featureCheck(quitter.terminationReason == .exit, "and is not signalled")
+    InstanceLock.release()
+
+    // A holder whose record is someone else's, as when it has not written its own yet.
+    let (unsaid, silent) = try holder("unsaid", session: ended)
+    try "1 \(ended)\n".write(to: unsaid, atomically: false, encoding: .utf8)
+    featureCheck(!InstanceLock.claim(unsaid, inLogin: { true }) && silent.isRunning, "One that does not say where it runs is left alone")
+    silent.terminate(); silent.waitUntilExit()
+
+    // A hard link of another name: a copy out of the bundle is not run once signed with a Developer ID, and a process run
+    // through a symbolic link keeps the name it points to. None across volumes.
+    let stranger = root.appendingPathComponent("stranger")
+    if (try? FileManager.default.linkItem(at: Bundle.main.executableURL!, to: stranger)) != nil {
+        let (strangerFile, foreign) = try holder("foreign", session: ended, as: stranger)
+        featureCheck(!InstanceLock.claim(strangerFile, inLogin: { true }) && foreign.isRunning, "Another program holding the file is not signalled")
+        foreign.terminate(); foreign.waitUntilExit()
+    }
+    print("PASS: instance lock left to an app of this session or one not saying where it runs, taken from one quitting or of an ended session (SIGTERM, SIGKILL), none ended from outside the login session or not gksdud")
+}
+
 func runPrereleaseTests() {
     let suite = "io.gksdud.channel-tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
@@ -1036,17 +1126,99 @@ func runAddedSourceTests() {
         "Into Korean the next layout is set up, at the cost of another input method's syllable")
     featureCheck(plan(ja, abc, next: "ko2", previous: "abc") == SwitchPlan(selections: [], risky: false))
     featureCheck(plan(abc, ko, next: "abc", previous: "ko2") == SwitchPlan(selections: [], risky: false), "Back to Korean from its layout is the shortcut alone")
+    var interruptedHistory = SourceHistory([abc.id, ko.id, ja.id])
+    interruptedHistory.invalidatePrevious()
+    interruptedHistory.note(abc.id)
+    featureCheck(plan(abc, ko, next: abc.id, previous: interruptedHistory.previous(of: abc.id))
+        == SwitchPlan(selections: [ko.id, abc.id], risky: false),
+        "After interrupted setup, establish Korean even if recency says it was previous but the native previous source is Japanese")
+    featureCheck(interruptedHistory.mostRecent([ko, ja]) == ko && interruptedHistory.ids == [abc.id, ko.id, ja.id],
+        "Invalidating the native previous destination preserves cycle and separate-key recency")
+    interruptedHistory.note(ko.id); interruptedHistory.note(abc.id)
+    interruptedHistory.preparedPrevious(); interruptedHistory.note(ko.id)
+    featureCheck(interruptedHistory.previous(of: ko.id) == abc.id
+        && plan(ko, abc, next: ko.id, previous: interruptedHistory.previous(of: ko.id)).selections.isEmpty,
+        "A prepared switch restores a known English/Korean pair without forcing every subsequent switch through setup")
+    var externalHistory = SourceHistory([abc.id, zh.id, ko.id])
+    featureCheck(externalHistory.validatedPrevious(of: abc.id, system: [abc.id, ko.id, zh.id]) == ko.id
+        && externalHistory.ids == [abc.id, zh.id, ko.id],
+        "A missed intermediate notification does not make recency the native shortcut destination")
+    featureCheck(externalHistory.validatedPrevious(of: abc.id, system: [ko.id, abc.id]) == nil
+        && externalHistory.validatedPrevious(of: abc.id, system: [abc.id]) == nil,
+        "A stale or incomplete system history cannot establish a previous source")
+    externalHistory.invalidatePrevious()
+    featureCheck(externalHistory.validatedPrevious(of: abc.id, system: [abc.id, ko.id]) == nil,
+        "An interrupted switch keeps its uncertainty even when system history is available")
+    var arrival = SourceArrival(target: ko.id, origin: abc.id)
+    arrival.observe(abc.id, at: 1)
+    arrival.observe(ko.id, at: 1.01)
+    featureCheck(!arrival.settled(ko.id, at: 1.02), "A brief target observation cannot release the next switch")
+    arrival.observe(abc.id, at: 1.025)
+    featureCheck(arrival.sawTarget && arrival.observed != arrival.target && !arrival.settled(ko.id, at: 1.1),
+        "A target that appeared then drifted away is not a completed arrival")
+    featureCheck(arrival.settled(abc.id, at: 1.1), "An external selection can settle without forcing the old target back")
+    arrival.observe(ko.id, at: 2)
+    arrival.observe(ko.id, at: 2.01)
+    featureCheck(arrival.settled(ko.id, at: 2.04) && !arrival.settled(abc.id, at: 2.04),
+        "Duplicate notices do not postpone an arrival, and completion checks the source again")
+    var nextFailure = NextSourceFailure()
+    nextFailure.failed("F13", at: 10, attempt: 1)
+    featureCheck(!nextFailure.allows("F13", at: 14) && nextFailure.allows("F16", at: 11)
+        && nextFailure.allows("F13", at: 15), "A temporarily stalled shortcut is retried without resetting activation")
+    nextFailure.failed("F13", at: 11, attempt: 1)
+    featureCheck(nextFailure.allows("F13", at: 15), "One pulse that changed nothing and then went elsewhere fails once")
+    nextFailure.failed("F13", at: 15, attempt: 2)
+    featureCheck(!nextFailure.allows("F13", at: 34) && nextFailure.allows("F13", at: 35), "Failing again right after, it waits longer")
+    for attempt in 3...9 { nextFailure.failed("F13", at: 100, attempt: attempt) }
+    featureCheck(!nextFailure.allows("F13", at: 699) && nextFailure.allows("F13", at: 700), "but is always tried again")
+    nextFailure.failed("F16", at: 700, attempt: 10)
+    featureCheck(!nextFailure.allows("F16", at: 704) && nextFailure.allows("F16", at: 705), "Another F-key starts over")
+    nextFailure.failed("F13", at: 20); nextFailure.clear()
+    nextFailure.failed("F13", at: 30)
+    featureCheck(nextFailure.allows("F13", at: 35), "An arrival in between starts over as well")
+    nextFailure.clear()
+    featureCheck(nextFailure.key == nil && nextFailure.allows("F13", at: 20), "A late successful arrival clears the backoff")
+    let selectorDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("gksdud-selector-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: selectorDirectory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: selectorDirectory) }
+    let selector = selectorDirectory.appendingPathComponent("selector")
+    func selectorScript(_ body: String) {
+        try! ("#!/bin/sh\n" + body + "\n").write(to: selector, atomically: true, encoding: .utf8)
+        try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: selector.path)
+    }
+    selectorScript("exit 0")
+    featureCheck(selectSourcesInHelpers(["test"], executable: selector, canContinue: { true }), "A fresh selector reports its successful exit")
+    selectorScript("exit 1")
+    featureCheck(!selectSourcesInHelpers(["test"], executable: selector, canContinue: { true }), "A failed selector never authorizes a pulse")
+    selectorScript("exec /bin/sleep 30")
+    var cancellationChecks = 0
+    featureCheck(!selectSourcesInHelpers(["test"], executable: selector, canContinue: { cancellationChecks += 1; return false })
+        && cancellationChecks > 0, "A cancelled request stops and reaps its selector")
+    let selectorStarted = ProcessInfo.processInfo.systemUptime
+    featureCheck(!selectSourcesInHelpers(["test"], executable: selector, canContinue: { true })
+        && ProcessInfo.processInfo.systemUptime - selectorStarted < 4, "A stuck selector is bounded rather than blocking input indefinitely")
+    let spent = ProcessInfo.processInfo.systemUptime
+    featureCheck(!selectSourcesInHelpers(["test"], executable: selector, until: spent, canContinue: { true })
+        && ProcessInfo.processInfo.systemUptime - spent < 0.5, "A selection after the switch's time is up does not wait again")
+    // Selectors start together, and each selects only when told: in order, and none after one failed or was cancelled.
+    let selected = selectorDirectory.appendingPathComponent("selected")
+    func selectedIDs() -> String { (try? String(contentsOf: selected, encoding: .utf8)) ?? "" }
+    selectorScript("/bin/dd bs=1 count=1 >/dev/null 2>&1; [ \"$2\" = fails ] && exit 1; echo \"$2\" >> '\(selected.path)'")
+    featureCheck(selectSourcesInHelpers(["a", "b", "c"], executable: selector, canContinue: { true }) && selectedIDs() == "a\nb\nc\n",
+        "Selectors started together select in order")
+    try? FileManager.default.removeItem(at: selected)
+    featureCheck(!selectSourcesInHelpers(["a", "fails", "c"], executable: selector, canContinue: { true }) && selectedIDs() == "a\n",
+        "A selector waiting behind a failed one never selects")
+    try? FileManager.default.removeItem(at: selected)
+    featureCheck(!selectSourcesInHelpers(["a", "b"], executable: selector, canContinue: { selectedIDs().isEmpty }) && selectedIDs() == "a\n",
+        "A switch cancelled after one selection stops the selector still waiting")
+    featureCheck(selectSourcesInHelpers([], executable: selector, canContinue: { true }), "No selection needs no selector")
     featureCheck(plan(ko, zh, next: "ko2", previous: "abc") == SwitchPlan(selections: ["zh", "ko2"], risky: false))
     featureCheck(plan(ko, abc, next: "ja", previous: "ja") == SwitchPlan(selections: ["abc", "ko2"], risky: true)
         && plan(ko, abc, next: nil, previous: nil).risky, "Only a lost setup leaves Korean's syllable at risk")
-    featureCheck(reselectsTarget(landed: false, current: "ja", origin: "ja", targetIsLayout: true), "A switch that did not land ends on its layout")
-    featureCheck(!reselectsTarget(landed: true, current: "ja", origin: "ja", targetIsLayout: true), "Back where it started after it landed stays there")
-    featureCheck(!reselectsTarget(landed: false, current: "abc", origin: "ja", targetIsLayout: true)
-        && !reselectsTarget(landed: false, current: "ja", origin: "ja", targetIsLayout: false), "Elsewhere, or toward an input method, nothing is selected")
-    featureCheck(!waitsBetweenSelections(bundles: ["com.apple.inputmethod.Korean", "com.apple.keyboardlayout.all", nil], always: false)
-        && waitsBetweenSelections(bundles: ["com.apple.inputmethod.Korean", "com.tencent.inputmethod.wetype"], always: false),
-        "Selections wait for each other only around a third-party input method")
-    featureCheck(waitsBetweenSelections(bundles: ["com.apple.inputmethod.Korean"], always: true), "Compatibility mode waits for any")
+    featureCheck(!involvesThirdParty(["com.apple.inputmethod.Korean", "com.apple.keyboardlayout.all", nil])
+        && involvesThirdParty(["com.apple.inputmethod.Korean", "com.tencent.inputmethod.wetype"]),
+        "Selections have processes of their own only around a third-party input method")
     // Notifications for a source already handled.
     var notifications = SourceNotifications()
     featureCheck(notifications.handles("abc", addedSources: true) && !notifications.handles("abc", addedSources: true), "With added sources a repeat is skipped")
@@ -1339,4 +1511,198 @@ func runUniversalControlTests() {
     }
     print("PASS: Universal Control long press told from the tap's, other Mac's keys by sending service, its lock followed, compatibility mode")
 }
+
+func runSourceSwitchTests() {
+    let name = "io.gksdud.source-switch-tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    let delegate = AppDelegate(engine: Engine(defaults: defaults, discover: { [] }))
+    // Not the app that happens to be in front while the tests run.
+    delegate.frontmostPID = { 100 }
+    delegate.switchLanding = "com.example.Target"; delegate.sourceSwitchOwner = -1
+    delegate.nextSent = ("from", "to", "F19")
+    let oldGeneration = delegate.landingGeneration
+    delegate.cancelSourceSwitch()
+    featureCheck(delegate.switchLanding == nil && delegate.sourceSwitchOwner == nil && delegate.nextSent == nil
+        && delegate.queuedSwitch == nil && !delegate.holdKeys && delegate.landingGeneration > oldGeneration,
+        "Focus loss invalidates delayed corrections and releases switch state")
+    delegate.switchLanding = "com.example.Target"
+    delegate.sourceSwitchOwner = 100
+    delegate.queuedSwitch = (InputSourceIdentity(id: "com.example.Queued", language: "en"), (CGEvent(source: nil)!, CGEvent(source: nil)!))
+    delegate.sourceMouseDown()
+    featureCheck(delegate.switchLanding == nil && delegate.queuedSwitch == nil && delegate.sourceSwitchOwner == nil,
+        "A mouse interaction cancels corrections and queued requests before a manual menu selection")
+    let rejectedGeneration = delegate.landingGeneration
+    featureCheck(!delegate.switchSource(to: InputSourceIdentity(id: "com.example.Target", language: "en"),
+        from: InputSourceIdentity(id: "com.example.Origin", language: "ko"), pulse: (CGEvent(source: nil)!, CGEvent(source: nil)!), owner: -1)
+        && delegate.sourceSwitchOwner == nil && delegate.landingGeneration == rejectedGeneration,
+        "A stale app owner is rejected before adopting a new front app or preparing any source")
+    var posted: [CGEvent] = []
+    delegate.postHeldKey = { posted.append($0) }
+    func key(_ down: Bool, repeated: Bool = false) -> CGEvent {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: 5, keyDown: down)!
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: repeated ? 1 : 0)
+        return event
+    }
+    delegate.switchLanding = "target"
+    delegate.sourceSwitchOwner = 100
+    delegate.holdKeys = true; delegate.heldKeys = [key(true)]
+    delegate.sourceMouseDown()
+    featureCheck(posted.isEmpty && delegate.heldKeys.isEmpty && !delegate.holdKeys,
+        "Clicking another field in the same app discards buffered text instead of posting it under the click")
+    featureCheck(delegate.sourceDiscardedKeys.consumes(key(true, repeated: true))
+        && delegate.sourceDiscardedKeys.consumes(key(false)) && !delegate.sourceDiscardedKeys.consumes(key(true)),
+        "Discarded presses keep their repeats and release out of the new field, without swallowing a new press")
+    delegate.sourceDiscardedKeys.discard([key(true)])
+    featureCheck(!delegate.sourceDiscardedKeys.consumes(key(true)), "A fresh press recovers when the old release was lost")
+    delegate.sourceDiscardedKeys.discard([key(true), key(false)])
+    featureCheck(!delegate.sourceDiscardedKeys.consumes(key(false)), "A fully discarded pair does not claim an unrelated release")
+    featureCheck(!delegate.holdKey(key(false)) && delegate.heldKeys.isEmpty,
+        "A release whose press already reached the app is never captured and discarded")
+    featureCheck(!delegate.holdKey(key(true, repeated: true)) && !delegate.holdKey(key(false)) && delegate.heldKeys.isEmpty,
+        "Repeating an already delivered press cannot transfer ownership of its release into the buffer")
+    featureCheck(delegate.holdKey(key(true)) && delegate.holdKey(key(false)) && delegate.bufferedSourceKeys.isEmpty,
+        "Only a buffered press claims its release")
+    delegate.discardHeldKeys()
+    for external in ["origin", "foreign"] {
+        let beforeInterrupt = posted.count
+        delegate.switchLanding = "target"
+        delegate.sourceSwitchOwner = 100
+        delegate.sourceHistory = SourceHistory(["origin", "target"])
+        delegate.sourceArrival = SourceArrival(target: "target", origin: "origin")
+        delegate.sourceArrival?.observe("target", at: 1)
+        delegate.sourceArrival?.observe(external, at: 1.01)
+        delegate.queuedSwitch = (InputSourceIdentity(id: "queued", language: "en"), (CGEvent(source: nil)!, CGEvent(source: nil)!))
+        delegate.holdKeys = true; delegate.heldKeys = [key(true), key(false)]
+        delegate.nextSent = ("origin", "target", "F13"); delegate.engine.nextFailure.failed("F13", at: 1)
+        delegate.settleSourceArrival(external, at: 1.1)
+        featureCheck(delegate.engine.nextFailure.allows("F13", at: 1.2), "The next-source shortcut that reached its target is not held back by a later choice")
+        featureCheck(delegate.switchLanding == nil && delegate.sourceArrival == nil && delegate.queuedSwitch == nil
+            && delegate.sourceSwitchOwner == nil && delegate.heldKeys.isEmpty && !delegate.holdKeys && posted.count == beforeInterrupt + 2
+            && delegate.sourceHistory.previous(of: "origin") == nil && delegate.logicalSource == delegate.currentSource,
+            "An external choice cancels the old goal and queue but preserves same-field text; the next key starts from the actual source")
+    }
+    let afterInterrupts = posted.count
+    delegate.sourceSwitchOwner = 100
+    delegate.switchLanding = "target"
+    delegate.sourceArrival = SourceArrival(target: "target", origin: "origin")
+    delegate.sourceArrival?.observe("origin", at: 1)
+    delegate.settleSourceArrival("origin", at: 1.1)
+    featureCheck(delegate.switchLanding == "target" && posted.count == afterInterrupts, "An unchanged origin waits without sending another pulse")
+    delegate.sourceArrival?.observe("foreign", at: 1.2)
+    delegate.nextSent = ("origin", "target", "F13")
+    delegate.settleSourceArrival("foreign", at: 1.3)
+    featureCheck(delegate.switchLanding == nil && posted.count == afterInterrupts, "A third source is preserved even when the target was never seen")
+    featureCheck(!delegate.engine.nextFailure.allows("F13", at: 6.2) && delegate.engine.nextFailure.allows("F13", at: 6.3),
+        "The next-source shortcut that went elsewhere is left alone for a while")
+    delegate.engine.nextFailure.clear()
+    delegate.sourceSwitchOwner = 100
+    delegate.switchLanding = "target"
+    delegate.sourceArrival = SourceArrival(target: "target", origin: "origin")
+    delegate.sourceArrival?.observe("target", at: 2)
+    delegate.holdKeys = true; delegate.heldKeys = [key(true), key(false)]
+    delegate.settleSourceArrival("target", at: 2.1)
+    featureCheck(delegate.switchLanding == nil && !delegate.holdKeys && posted.count == afterInterrupts + 2,
+        "A stable intended arrival still releases its buffered press and release in order")
+    delegate.sourceSwitchOwner = 100
+    delegate.switchLanding = "target"
+    delegate.holdKeys = true; delegate.heldKeys = [key(true), key(false)]
+    let timeoutGeneration = delegate.landingGeneration
+    delegate.expireSourceSwitch(generation: timeoutGeneration - 1, owner: delegate.sourceSwitchOwner)
+    featureCheck(delegate.switchLanding == "target" && posted.count == afterInterrupts + 2, "A stale timeout cannot finish another request")
+    delegate.expireSourceSwitch(generation: timeoutGeneration, owner: delegate.sourceSwitchOwner)
+    featureCheck(delegate.switchLanding == nil && !delegate.holdKeys && posted.count == afterInterrupts + 4,
+        "A timeout in the same input window releases normal text without forcing an input source")
+    var waiting = SourceArrival(target: "target", origin: "origin", started: 10)
+    featureCheck(!waiting.stalled(at: 10.29) && waiting.stalled(at: 10.3), "A switch that changed nothing is given a moment before it counts as unheard")
+    waiting.observe("origin", at: 10.1)
+    featureCheck(waiting.stalled(at: 10.3), "A notice that leaves the source where it started is still nothing")
+    waiting.observe("target", at: 10.2); waiting.observe("origin", at: 10.25)
+    featureCheck(!waiting.stalled(at: 10.5), "A switch that reached its target and was undone is not retried")
+    var elsewhere = SourceArrival(target: "target", origin: "origin", started: 10)
+    elsewhere.observe("foreign", at: 10.1)
+    featureCheck(!elsewhere.stalled(at: 10.5), "A switch that went elsewhere is settled as one, not retried")
+    func stall() {
+        delegate.sourceSwitchOwner = 100
+        delegate.switchLanding = "target"
+        delegate.sourceHistory = SourceHistory(["origin", "target"])
+        delegate.sourceArrival = SourceArrival(target: "target", origin: "origin", started: 10)
+        delegate.queuedSwitch = (InputSourceIdentity(id: "queued", language: "en"), (CGEvent(source: nil)!, CGEvent(source: nil)!))
+        delegate.nextSent = ("origin", "target", "F13")
+        delegate.holdKeys = true; delegate.heldKeys = [key(true), key(false)]
+    }
+    let beforeStall = posted.count
+    delegate.engine.nextFailure.clear()
+    var answers = true
+    delegate.keyFocusAnswers = { answers }
+    stall()
+    delegate.retryStalledSwitch(at: 10.2)
+    featureCheck(delegate.switchLanding == "target" && delegate.queuedSwitch != nil && posted.count == beforeStall,
+        "A key right after a switch still waits behind it")
+    answers = false
+    delegate.retryStalledSwitch(at: 10.6)
+    featureCheck(delegate.switchLanding == "target" && delegate.queuedSwitch != nil && delegate.engine.nextFailure.allows("F13", at: 10.7),
+        "A busy app keeps the first shortcut to go through: nothing is sent on top of it")
+    answers = true
+    delegate.frontmostPID = { 7 }
+    delegate.retryStalledSwitch(at: 10.6)
+    featureCheck(delegate.switchLanding == "target", "Another app's unheard switch is left to its own cancellation")
+    delegate.frontmostPID = { 100 }
+    delegate.retryStalledSwitch(at: 10.6)
+    featureCheck(delegate.switchLanding == nil && delegate.sourceArrival == nil && delegate.queuedSwitch == nil && !delegate.holdKeys
+        && posted.count == beforeStall + 2 && delegate.sourceHistory.previous(of: "origin") == nil
+        && delegate.logicalSource == delegate.currentSource && !delegate.engine.nextFailure.allows("F13", at: 10.7),
+        "A key pressed after an unheard switch gives it up and starts from the source in use, by selections")
+    delegate.engine.nextFailure.clear()
+    // The process macOS switches to the previous source with, ended and started again.
+    var up = true, there = true, starts = 0, clock: TimeInterval = 100, upAt: TimeInterval?
+    var switcher = InputSwitcher()
+    switcher.running = { up }; switcher.present = { there }; switcher.start = { starts += 1 }
+    switcher.now = { clock }
+    switcher.pause = { clock += $0; if let at = upAt, clock >= at { up = true } }
+    switcher.wake(waiting: true)
+    featureCheck(starts == 0 && clock == 100, "A running input switcher is left alone and nothing waits")
+    up = false; there = false
+    switcher.wake(waiting: true)
+    featureCheck(starts == 0 && clock == 100, "Without the switcher's launch agent nothing is started or waited for")
+    there = true; upAt = 100.1
+    switcher.wake(waiting: true)
+    featureCheck(starts == 1 && up && clock >= 100.1 && clock < 100.12 && !switcher.pending, "A pulse starts an ended switcher and waits until it is up")
+    up = false; upAt = 200.1; clock = 200
+    switcher.wake(waiting: false)
+    featureCheck(starts == 2 && clock == 200, "Found gone between presses, it is started without waiting")
+    clock = 200.05
+    switcher.wake(waiting: true)
+    featureCheck(starts == 2 && up && clock >= 200.1 && clock < 200.12, "A pulse right after that start waits for it instead of starting another")
+    up = false; upAt = nil; clock = 300
+    switcher.wake(waiting: true)
+    featureCheck(starts == 3 && !up && clock >= 300.3 && clock < 300.32, "One that does not come up is waited for only so long")
+    clock = 301
+    switcher.wake(waiting: true); switcher.wake(waiting: false)
+    featureCheck(starts == 3 && clock == 301, "And is then left alone for a while: no press waits again, nothing is started again")
+    clock = 311
+    switcher.wake(waiting: false)
+    featureCheck(starts == 4 && switcher.gap == 40, "Later it is tried again")
+    clock = 330
+    switcher.wake(waiting: false); switcher.wake(waiting: true)
+    featureCheck(starts == 4 && clock == 330, "Each time it does not come up, the next try is further away")
+    clock = 352
+    switcher.wake(waiting: false)
+    up = true; switcher.wake(waiting: false)
+    featureCheck(starts == 5 && !switcher.pending, "Up at last, that start is over")
+    up = false; clock = 360
+    switcher.wake(waiting: false)
+    let short = switcher.gap
+    clock = 380
+    switcher.wake(waiting: false)
+    featureCheck(starts == 5 && short == 600 && switcher.gap == 600, "Ended soon after its start, it is not started again at once, and that is counted once")
+    upAt = 380.05
+    switcher.wake(waiting: true)
+    featureCheck(starts == 6 && up && clock < 380.07, "A pulse still starts it then")
+    up = false; clock = 500
+    switcher.wake(waiting: false)
+    featureCheck(starts == 7 && switcher.gap == InputSwitcher.rest, "One that ran for a while is started again at once")
+    print("PASS: source switch ownership, same-app click buffer disposal, discarded releases, external choices, queued cancellation, unheard switches and the ended input switcher")
+}
+
 #endif
